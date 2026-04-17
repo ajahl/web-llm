@@ -304,7 +304,14 @@ export function getCacheBackend(appConfig: AppConfig): CacheBackend {
  * requires an update of the model libraries.
  */
 export const modelVersion = "v0_2_80";
+const globalModelLibURLPrefix =
+  typeof globalThis !== "undefined"
+    ? (globalThis as typeof globalThis & {
+        __WEBLLM_MODEL_LIB_URL_PREFIX__?: string;
+      }).__WEBLLM_MODEL_LIB_URL_PREFIX__
+    : undefined;
 export const modelLibURLPrefix =
+  globalModelLibURLPrefix ||
   "https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/main/web-llm-models/";
 
 /**

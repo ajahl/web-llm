@@ -316,6 +316,9 @@ export class MLCEngine implements MLCEngineInterface {
       }
     };
     const wasmSource = await fetchWasmSource();
+    this.logger(
+      `[debug] wasm source loaded: url=${wasmUrl} | bytes=${wasmSource.byteLength}`,
+    );
 
     if (modelRecord.integrity?.model_lib) {
       await verifyIntegrity(
@@ -327,11 +330,175 @@ export class MLCEngine implements MLCEngineInterface {
     }
 
     const wasm = new Uint8Array(wasmSource);
+    const wasiProvider = tvmjs.createPolyfillWASI() as Record<string, any>;
+    const compactImports = wasiProvider.imports as
+      | Record<string, any>
+      | undefined;
+    let wasmImports: Record<string, any> = wasiProvider;
+
+    // Locally compiled model libraries can still use the standalone-wasm ABI
+    // even when the bundled runtime exposes minified compact imports. Adapt the
+    // compact provider into the env + wasi_snapshot_preview1 shape these model
+    // libraries expect.
+    if (
+      compactImports !== undefined &&
+      compactImports.wasi_snapshot_preview1 === undefined &&
+      compactImports.a !== undefined &&
+      typeof wasiProvider.start === "function"
+    ) {
+      const compact = compactImports.a as Record<string, any>;
+      let modelMemory: WebAssembly.Memory | undefined;
+      const getMemoryViews = () => {
+        if (modelMemory === undefined) {
+          throw new Error("WASM memory is not initialized yet");
+        }
+        return {
+          HEAPU8: new Uint8Array(modelMemory.buffer),
+          HEAP32: new Int32Array(modelMemory.buffer),
+          HEAPU32: new Uint32Array(modelMemory.buffer),
+          HEAP64: new BigInt64Array(modelMemory.buffer),
+        };
+      };
+      const readAscii = (ptr: number, len: number) => {
+        const { HEAPU8 } = getMemoryViews();
+        return new TextDecoder().decode(HEAPU8.subarray(ptr, ptr + len));
+      };
+      const clock_time_get = (
+        clockId: number,
+        ignoredPrecision: bigint | number,
+        ptime: number,
+      ) => {
+        void ignoredPrecision;
+        if (clockId !== 0 && clockId !== 1 && clockId !== 2 && clockId !== 3) {
+          return 28;
+        }
+        const now =
+          clockId === 0
+            ? Date.now()
+            : typeof performance !== "undefined"
+              ? performance.now()
+              : Date.now();
+        const nsec = Math.round(now * 1e6);
+        const { HEAP32 } = getMemoryViews();
+        HEAP32[ptime >> 2] = nsec >>> 0;
+        HEAP32[(ptime + 4) >> 2] = Math.floor(nsec / 2 ** 32) >>> 0;
+        return 0;
+      };
+      const fd_write = (
+        fd: number,
+        iovs: number,
+        iovcnt: number,
+        pnum: number,
+      ) => {
+        const { HEAPU32 } = getMemoryViews();
+        let written = 0;
+        for (let i = 0; i < iovcnt; i += 1) {
+          const ptr = HEAPU32[(iovs >> 2) + i * 2];
+          const len = HEAPU32[(iovs >> 2) + i * 2 + 1];
+          if ((fd === 1 || fd === 2) && len > 0) {
+            this.logger(readAscii(ptr, len));
+          }
+          written += len;
+        }
+        HEAPU32[pnum >> 2] = written;
+        return 0;
+      };
+      const fd_read = (
+        _fd: number,
+        _iovs: number,
+        _iovcnt: number,
+        pnum: number,
+      ) => {
+        const { HEAPU32 } = getMemoryViews();
+        HEAPU32[pnum >> 2] = 0;
+        return 0;
+      };
+      const fd_close = (_fd: number) => 0;
+      const environ_sizes_get = (penvironCount: number, penvironBufSize: number) => {
+        const { HEAPU32 } = getMemoryViews();
+        HEAPU32[penvironCount >> 2] = 0;
+        HEAPU32[penvironBufSize >> 2] = 0;
+        return 0;
+      };
+      const environ_get = (_environ: number, _environBuf: number) => 0;
+      const fd_seek = (
+        _fd: number,
+        _offset: bigint | number,
+        _whence: number,
+        newOffset: number,
+      ) => {
+        const { HEAP64 } = getMemoryViews();
+        HEAP64[newOffset >> 3] = BigInt(0);
+        return 0;
+      };
+      const proc_exit = (code: number) => {
+        throw new Error(`WASM requested proc_exit(${code})`);
+      };
+      wasmImports = {
+        env: {
+          TVMFFIWasmFunctionDeleter: compact.j,
+          TVMFFIWasmSafeCall: compact.k,
+          _ZN3tvm7runtime9threading10NumThreadsEv: compact.l,
+          _ZN3tvm7runtime9threading15ResetThreadPoolEv: compact.s,
+          emscripten_notify_memory_growth: () => {},
+        },
+        wasi_snapshot_preview1: {
+          clock_time_get,
+          proc_exit,
+          fd_write,
+          fd_read,
+          fd_close,
+          environ_sizes_get,
+          environ_get,
+          fd_seek,
+        },
+        __setMemory: (memory: WebAssembly.Memory) => {
+          modelMemory = memory;
+        },
+      };
+    } else if (wasiProvider.wasiImport && typeof wasiProvider.start === "function") {
+      wasmImports = {
+        wasiImport: wasiProvider.wasiImport,
+        start: wasiProvider.start.bind(wasiProvider),
+      };
+    }
+
     const tvm = await tvmjs.instantiate(
-      wasm.buffer,
-      tvmjs.createPolyfillWASI(),
+      (() => {
+        const topLevelKeys = Object.keys(wasmImports);
+        const importKeys =
+          wasmImports.imports !== undefined
+            ? Object.keys(wasmImports.imports)
+            : [];
+        this.logger(
+          `[debug] wasm import shape: top-level=${topLevelKeys.join(",")} | imports=${importKeys.join(",")}`,
+        );
+        return wasm.buffer;
+      })(),
+      wasmImports,
       this.logger,
     );
+
+    const probeNames = [
+      "ffi.FunctionListGlobalNamesFunctor",
+      "ffi.GetKwargsObject",
+      "ffi.SystemLib",
+      "runtime.TVMTensorAllocWithScope",
+      "runtime.TVMTensorCopyFromTo",
+      "runtime.TVMTensorCreateView",
+      "vm.builtin.tensor_cache.get",
+      "vm.builtin.param_module_from_cache",
+    ];
+    for (const name of probeNames) {
+      try {
+        tvm.getGlobalFunc(name);
+        this.logger(`[debug] global ok: ${name}`);
+      } catch (err) {
+        this.logger(
+          `[debug] global missing: ${name} | error=${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     if (this.initProgressCallback !== undefined) {
       tvm.registerInitProgressCallback(this.initProgressCallback);
