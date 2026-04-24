@@ -35,6 +35,10 @@ import {
 
 type ImageURL = ChatCompletionContentPartImage.ImageURL;
 
+const GEMMA4_DECODE_FILTER_TOKEN_IDS = new Set([
+  46, 47, 48, 49, 50, 51, 52, 98, 100, 101,
+]);
+
 export class LLMChatPipeline {
   private config: ChatConfig;
   private tokenizer: Tokenizer;
@@ -77,6 +81,7 @@ export class LLMChatPipeline {
   private resetStatsPerPrefill = true;
   private stopStr: string[];
   private stopTokens: Array<number>;
+  private filterGemma4DecodedSpecialTokens = false;
 
   // states
   private outputMessage = "";
@@ -167,6 +172,9 @@ export class LLMChatPipeline {
     );
     this.stopStr = this.conversation.getStopStr();
     this.stopTokens = this.conversation.getStopTokens();
+    this.filterGemma4DecodedSpecialTokens =
+      config.model_type === "gemma4" ||
+      config.conv_template?.name === "gemma4_instruction";
     if (config.bos_token_id !== undefined) {
       this.bosTokenId = config.bos_token_id;
     }
@@ -656,7 +664,9 @@ export class LLMChatPipeline {
               );
           }
           const grammar: xgr.CompiledGrammar =
-            responseFormat.type === undefined
+            responseFormat.type === undefined ||
+            (responseFormat.type === "json_object" &&
+              (responseFormat.schema === undefined || responseFormat.schema === null))
               ? await this.grammarCompiler!.compileBuiltinJSONGrammar()
               : responseFormat.type === "json_object"
                 ? await this.grammarCompiler!.compileJSONSchema(
@@ -873,7 +883,13 @@ export class LLMChatPipeline {
     }
 
     // Stop condition 2: stop string; update `this.outputMessage` subsequently
-    let outputMessage = this.tokenizer.decode(new Int32Array(this.outputIds));
+    let outputIdsForDecode = this.outputIds;
+    if (this.filterGemma4DecodedSpecialTokens) {
+      outputIdsForDecode = outputIdsForDecode.filter(
+        (id) => !GEMMA4_DECODE_FILTER_TOKEN_IDS.has(id),
+      );
+    }
+    let outputMessage = this.tokenizer.decode(new Int32Array(outputIdsForDecode));
     let stopPos = -1;
     for (const stopStr of stopStrs) {
       // Stop at the first stopStr we find

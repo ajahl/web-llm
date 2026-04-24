@@ -14,6 +14,7 @@ import { ModelIntegrity } from "./integrity";
  * Conversation template config
  */
 export interface ConvTemplateConfig {
+  name?: string;
   system_template: string;
   system_message: string;
   roles: Record<Role, string>;
@@ -91,6 +92,7 @@ export interface ChatConfig {
   top_p: number;
   temperature: number;
   bos_token_id?: number;
+  model_type?: string;
 }
 
 /**

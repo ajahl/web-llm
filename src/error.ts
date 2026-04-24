@@ -245,6 +245,17 @@ export class FeatureSupportError extends Error {
   }
 }
 
+export class StorageBufferBindingSizeError extends Error {
+  constructor(modelId: string, requiredBytes: number, availableBytes: number) {
+    super(
+      `Model "${modelId}" requires maxStorageBufferBindingSize >= ${requiredBytes} bytes, ` +
+        `but this WebGPU device only provides ${availableBytes} bytes. ` +
+        `Try a smaller model, a more aggressive quantization, or a device/browser with higher WebGPU limits.`,
+    );
+    this.name = "StorageBufferBindingSizeError";
+  }
+}
+
 export class UnsupportedFieldsError extends Error {
   constructor(unsupportedFields: string[], targetClass: string) {
     super(

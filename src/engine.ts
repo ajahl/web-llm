@@ -63,6 +63,7 @@ import {
   FeatureSupportError,
   MissingModelWasmError,
   ShaderF16SupportError,
+  StorageBufferBindingSizeError,
   WebGPUNotAvailableError,
   ReloadArgumentSizeUnmatchedError,
   IncorrectPipelineLoadedError,
@@ -524,6 +525,17 @@ export class MLCEngine implements MLCEngineInterface {
           throw new FeatureSupportError(feature);
         }
       }
+    }
+    if (
+      modelRecord.buffer_size_required_bytes !== undefined &&
+      gpuDetectOutput.device.limits.maxStorageBufferBindingSize <
+        modelRecord.buffer_size_required_bytes
+    ) {
+      throw new StorageBufferBindingSizeError(
+        modelId,
+        modelRecord.buffer_size_required_bytes,
+        gpuDetectOutput.device.limits.maxStorageBufferBindingSize,
+      );
     }
 
     // Most device lost happens in `reload()` since we allocate memory ahead of time. So we can
