@@ -758,7 +758,25 @@ export class LLMChatPipeline {
     // 4. Sample, stats, post process token sampled.
     // We wait for prefill and grammar matcher init to finish
     await Promise.all([this.device.sync(), grammarMatcherInitPromise]);
-    const nextToken = await this.sampleTokenFromLogits(logits!, genConfig);
+    // L3a workaround: Gemma 4 stochastically samples EOS / <turn|> as the
+    // very first decode token after prefill for certain agent-style prompts.
+    // Apply a strong negative logit bias to stop tokens on this first sample
+    // so the model is forced to pick a content token. Subsequent decodeStep
+    // calls use the unmodified genConfig, so EOS still terminates legitimately
+    // once any content has been emitted. See GEMMA4_UPSTREAM_FIXES.md §6c L3a.
+    let firstSampleGenConfig = genConfig;
+    if (this.filterGemma4DecodedSpecialTokens && this.stopTokens.length > 0) {
+      const stopBias: Record<string, number> = {};
+      for (const tok of this.stopTokens) {
+        stopBias[String(tok)] = -100;
+      }
+      const userBias = (genConfig as any)?.logit_bias ?? {};
+      firstSampleGenConfig = {
+        ...(genConfig ?? {}),
+        logit_bias: { ...userBias, ...stopBias },
+      } as GenerationConfig;
+    }
+    const nextToken = await this.sampleTokenFromLogits(logits!, firstSampleGenConfig);
     logits!.dispose();
     const tend = performance.now();
 
